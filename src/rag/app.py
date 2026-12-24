@@ -1,3 +1,5 @@
+import functools
+import hashlib
 import json
 import os
 import re
@@ -15,6 +17,14 @@ OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
 CHAT_MODEL = os.getenv("CHAT_MODEL", "qwen3:4b")
 DEFAULT_TOP_K = int(os.getenv("TOP_K", "3"))
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "2048"))
+OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "512"))
+OLLAMA_THINK = os.getenv("OLLAMA_THINK", "false").lower() in ("1", "true", "yes")
+CACHE_DIR = Path(os.getenv("RAG_CACHE_DIR", ".rag_cache"))
+
+# Shared HTTP session for connection pooling (keep-alive)
+_session = requests.Session()
 
 
 def get_docs_dir() -> Path:
@@ -42,7 +52,7 @@ def get_docs_dir() -> Path:
 def check_ollama_health(timeout: float = 3.0) -> Tuple[bool, str]:
     """Check if Ollama server is reachable."""
     try:
-        r = requests.get(f"{OLLAMA_URL}/api/tags", timeout=timeout)
+        r = _session.get(f"{OLLAMA_URL}/api/tags", timeout=timeout)
         if r.status_code == 200:
             return True, "Ollama is ready"
         return False, f"Ollama returned HTTP status {r.status_code}"
@@ -50,17 +60,19 @@ def check_ollama_health(timeout: float = 3.0) -> Tuple[bool, str]:
         return False, str(e)
 
 
-def wait_for_ollama(timeout_seconds: int = 60, retry_interval: float = 2.0) -> bool:
+def wait_for_ollama(timeout_seconds: int = 60, retry_interval: float = 0.5) -> bool:
     """Poll Ollama until it is responsive or timeout expires."""
     print(f"Connecting to Ollama at {OLLAMA_URL}...", end="", flush=True)
     start_time = time.time()
+    delay = retry_interval
     while time.time() - start_time < timeout_seconds:
         healthy, _ = check_ollama_health(timeout=2.0)
         if healthy:
             print(" Connected!")
             return True
         print(".", end="", flush=True)
-        time.sleep(retry_interval)
+        time.sleep(delay)
+        delay = min(delay * 1.5, 2.0)
     print(" Timeout!")
     return False
 
@@ -78,11 +90,12 @@ def embed(texts: List[str], batch_size: int = 32) -> np.ndarray:
     for i in range(0, len(texts), batch_size):
         batch = texts[i : i + batch_size]
         try:
-            r = requests.post(
+            r = _session.post(
                 f"{OLLAMA_URL}/api/embed",
                 json={
                     "model": EMBED_MODEL,
                     "input": batch,
+                    "keep_alive": OLLAMA_KEEP_ALIVE,
                 },
                 timeout=120,
             )
@@ -104,6 +117,29 @@ def embed(texts: List[str], batch_size: int = 32) -> np.ndarray:
             ) from e
 
     return np.array(all_embeddings, dtype=np.float32)
+
+
+@functools.lru_cache(maxsize=128)
+def _embed_query_cached(question: str, model: str) -> np.ndarray:
+    """Embed and normalize a single query string, cached in memory per model."""
+    vec = embed([question])[0]
+    return vec / (np.linalg.norm(vec) + 1e-10)
+
+
+def warm_chat_model() -> None:
+    """Pre-load the chat model into Ollama memory to avoid cold-start latency."""
+    try:
+        _session.post(
+            f"{OLLAMA_URL}/api/chat",
+            json={
+                "model": CHAT_MODEL,
+                "messages": [],
+                "keep_alive": OLLAMA_KEEP_ALIVE,
+            },
+            timeout=30,
+        )
+    except requests.exceptions.RequestException:
+        pass
 
 
 # --------------------------------
@@ -180,32 +216,99 @@ def load_documents(docs_dir: Optional[Path] = None) -> List[str]:
 
 
 # --------------------------------
-# RAG INDEX
+# RAG INDEX & DISK CACHE
 # --------------------------------
 
+def _compute_docs_fingerprint(dir_path: Path, target_size: int = 600) -> str:
+    """Compute a content hash for all markdown files and embedding settings."""
+    hasher = hashlib.sha256(f"{EMBED_MODEL}:{target_size}".encode("utf-8"))
+    for file in sorted(dir_path.glob("*.md")):
+        hasher.update(file.name.encode("utf-8"))
+        hasher.update(file.read_bytes())
+    return hasher.hexdigest()
+
+
+def _load_cached_index(cache_dir: Path, fingerprint: str) -> Optional["RAGIndex"]:
+    """Load precomputed chunks and normalized vectors from disk if available."""
+    chunks_path = cache_dir / f"{fingerprint}.json"
+    vectors_path = cache_dir / f"{fingerprint}.npz"
+    if not (chunks_path.exists() and vectors_path.exists()):
+        return None
+    try:
+        chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
+        with np.load(vectors_path) as data:
+            normalized_vectors = np.array(data["vectors"], dtype=np.float32)
+        return RAGIndex(chunks, normalized_vectors, normalized=True)
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _save_cached_index(cache_dir: Path, fingerprint: str, index: "RAGIndex") -> None:
+    """Persist chunks and normalized vectors to disk for fast subsequent startups."""
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        chunks_path = cache_dir / f"{fingerprint}.json"
+        vectors_path = cache_dir / f"{fingerprint}.npz"
+        chunks_path.write_text(json.dumps(index.chunks), encoding="utf-8")
+        np.savez(vectors_path, vectors=index.normalized_vectors)
+    except OSError:
+        # Non-fatal if cache directory is read-only
+        pass
+
+
 class RAGIndex:
-    def __init__(self, chunks: List[str], chunk_vectors: np.ndarray):
+    def __init__(
+        self,
+        chunks: List[str],
+        chunk_vectors: np.ndarray,
+        *,
+        normalized: bool = False,
+    ):
         self.chunks = chunks
-        # Normalize chunk vectors for cosine similarity via dot product
-        norms = np.linalg.norm(chunk_vectors, axis=1, keepdims=True) + 1e-10
-        self.normalized_vectors = chunk_vectors / norms
+        if normalized:
+            self.normalized_vectors = chunk_vectors
+        else:
+            # Normalize chunk vectors for cosine similarity via dot product
+            norms = np.linalg.norm(chunk_vectors, axis=1, keepdims=True) + 1e-10
+            self.normalized_vectors = chunk_vectors / norms
 
     @classmethod
-    def from_documents(cls, docs_dir: Optional[Path] = None) -> "RAGIndex":
-        chunks = load_documents(docs_dir)
+    def from_documents(
+        cls,
+        docs_dir: Optional[Path] = None,
+        cache_dir: Optional[Path] = CACHE_DIR,
+    ) -> "RAGIndex":
+        dir_path = docs_dir or get_docs_dir()
+        if not dir_path.exists() or not dir_path.is_dir():
+            raise RuntimeError(f"Documents directory not found at: {dir_path}")
+
+        fingerprint = _compute_docs_fingerprint(dir_path)
+        if cache_dir is not None:
+            cached = _load_cached_index(cache_dir, fingerprint)
+            if cached is not None:
+                return cached
+
+        chunks = load_documents(dir_path)
         vectors = embed(chunks)
-        return cls(chunks, vectors)
+        index = cls(chunks, vectors)
+        if cache_dir is not None:
+            _save_cached_index(cache_dir, fingerprint, index)
+        return index
 
     def retrieve(self, question: str, k: int = DEFAULT_TOP_K) -> List[str]:
         if not self.chunks:
             return []
 
-        q_vec = embed([question])[0]
-        q_norm = q_vec / (np.linalg.norm(q_vec) + 1e-10)
-
+        q_norm = _embed_query_cached(question, EMBED_MODEL)
         scores = self.normalized_vectors @ q_norm
         k_actual = min(k, len(self.chunks))
-        top_indices = np.argsort(scores)[::-1][:k_actual]
+
+        if k_actual >= len(self.chunks):
+            top_indices = np.argsort(scores)[::-1]
+        else:
+            # O(N) partial selection, then sort only the top k
+            top_indices = np.argpartition(scores, -k_actual)[-k_actual:]
+            top_indices = top_indices[np.argsort(scores[top_indices])[::-1]]
 
         return [self.chunks[i] for i in top_indices]
 
@@ -236,12 +339,18 @@ def ask_llm(prompt: str, context: Optional[str] = None) -> None:
     messages.append({"role": "user", "content": user_content})
 
     try:
-        r = requests.post(
+        r = _session.post(
             f"{OLLAMA_URL}/api/chat",
             json={
                 "model": CHAT_MODEL,
                 "stream": True,
                 "messages": messages,
+                "think": OLLAMA_THINK,
+                "keep_alive": OLLAMA_KEEP_ALIVE,
+                "options": {
+                    "num_ctx": OLLAMA_NUM_CTX,
+                    "num_predict": OLLAMA_NUM_PREDICT,
+                },
             },
             stream=True,
             timeout=(10, None),
@@ -310,7 +419,9 @@ def main() -> None:
     print("Loading documents and generating embeddings...")
     try:
         index = RAGIndex.from_documents()
-        print(f"Successfully loaded and indexed {len(index.chunks)} chunks!\n")
+        print(f"Successfully loaded and indexed {len(index.chunks)} chunks!")
+        warm_chat_model()
+        print()
     except Exception as e:
         print(f"\n[!] Failed to initialize knowledge base: {e}")
         sys.exit(1)
