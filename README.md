@@ -109,3 +109,4 @@ The application can be configured via environment variables:
         ├── __main__.py     # Entrypoint for python -m rag
         └── app.py          # Core RAG implementation (chunking, embed, retrieve, LLM)
 ```
+test line
